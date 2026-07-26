@@ -19,72 +19,15 @@ The system is built entirely on AWS utilizing serverless infrastructure to minim
 ### 2.1 High-Level System Architecture Diagram
 
 ```mermaid
-flowchart TD
-    subgraph Client ["External Clients"]
-        Customer["Global B2B Customer"]
-    end
-
-    subgraph Ingestion ["1. Serverless Email Ingestion & Buffering"]
-        SES["AWS SES (Email Receipt)"]
-        S3Raw["S3 Raw Email Bucket (.eml + Headers)"]
-        SQS["Amazon SQS Ingestion Queue (1-Hr SLA Buffer)"]
-        DLQ["SQS Dead-Letter Queue (DLQ Alerting)"]
-    end
-
-    subgraph CoreEngine ["2. Core Processing & State Machine (AWS VPC)"]
-        Lambda["AWS Lambda Core Processing Engine (Python 3.12, Max Concurrency 5-10)"]
-        StateDB[("DynamoDB OrderStateTable (Thread States & GSI Order History)")]
-        ProfileDB[("DynamoDB CustomerProfilesTable (Preferences & Re-Order Templates)")]
-    end
-
-    subgraph LLMOrchestration ["3. LLM Model Routing & Tool Calling"]
-        HeavyLLM["Frontier Heavy LLM (Extraction & Tool Invocation)"]
-        LightLLM["Lightweight LLM (Intent & Email Response Drafting)"]
-        Tools["LLM Registered Tools (Cargo Math, Timezone Engine, Internal Cost)"]
-    end
-
-    subgraph CachingExternal ["4. External Logistics & Dual-Tier Caching"]
-        Redis[("Amazon ElastiCache Redis (Tier 1 Port & Tier 2 Rate Cache)")]
-        SeaRatesAPI["SeaRates API (Location & Spot Freight Rates)"]
-    end
-
-    subgraph Fulfilment ["5. Response, HITL & Observability"]
-        Clarification["Clarification Email Loop (AWAITING_MISSING_INFO)"]
-        QuoteEmail["Customer Quote Email (With Expiration Timestamp)"]
-        HITLDashboard["HITL Management Dashboard (Real-World Overrides & Profit Margins)"]
-        BookingAPI["Internal Container Booking API"]
-        AthenaS3[("S3 Analytics Parquet Data Lake & Amazon Athena")]
-        CloudWatch["AWS CloudWatch Alarms & AWS X-Ray Tracing"]
-    end
-
-    %% Flow Connections
-    Customer -->|1. Sends Email Request| SES
-    SES -->|Save Raw .eml| S3Raw
-    S3Raw -->|S3 Event Notification| SQS
-    SQS -->|Batch Pull 10-20 msgs| Lambda
-    SQS -.->|Failed 3x Retries| DLQ
-
-    Lambda <-->|Idempotency & State Updates| StateDB
-    Lambda <-->|Query Profile & Past Orders| ProfileDB
-
-    Lambda <-->|Structure Extraction & Tools| HeavyLLM
-    HeavyLLM -->|Executes Registered Tools| Tools
-    Tools <-->|Cache-Aside Pattern| Redis
-    Redis <-->|Cache Miss HTTP GET| SeaRatesAPI
-
-    Lambda <-->|Draft Responses| LightLLM
-    Lambda -->|If Missing/Invalid Data| Clarification
-    Clarification -->|Dispatches Reply| Customer
-
-    Lambda -->|If Valid Quote| QuoteEmail
-    QuoteEmail -->|Sends Quote| Customer
-
-    Customer -->|Approve Quote| SES
-    Lambda -->|Stage Approved Order| HITLDashboard
-    HITLDashboard -->|Rep Overrides & Approval| BookingAPI
-    Lambda -->|Stream Parquet Logs| AthenaS3
-
-    Lambda -.->|Emit Metrics & Tracing| CloudWatch
+flowchart LR
+    Customer["Customer Email"] --> Ingestion["1. Ingestion & SQS Buffer"]
+    Ingestion --> Processing["2. Lambda Core Engine"]
+    Processing <--> LLM["3. LLM Tool Calling Engine"]
+    Processing <--> Quoting["4. SeaRates Quoting & Redis Cache"]
+    Processing --> Dispatch{"5. Action Router"}
+    Dispatch -->|Missing Info| Clarify["Send Clarification Email"]
+    Dispatch -->|Valid Quote| Customer
+    Dispatch -->|Customer Acceptance| HITL["HITL Booking Execution"]
 ```
 
 ---
@@ -92,6 +35,14 @@ flowchart TD
 ## 3. Component Deep Dive
 
 ### 3.1 Event-Driven Ingestion & SQS Queue Buffering
+
+```mermaid
+flowchart LR
+    SES["AWS SES"] -->|Save .eml| S3["S3 Raw Bucket"]
+    S3 -->|PutObject Event| SQS["Amazon SQS Queue"]
+    SQS -->|1-Hr SLA Batch Pull| Lambda["Lambda Engine"]
+```
+
 *   **AWS SES & S3 Ingestion:** Inbound emails are captured by SES and written to the Raw Email S3 Bucket.
 *   **Amazon SQS Buffer Queue:** Upon `S3:PutObject`, an S3 event notification pushes the event payload to an Amazon SQS Ingestion Queue (`EmailProcessingQueue`).
 *   **Decoupled Processing & 1-Hour SLA Alignment:** Because B2B order emails tolerate up to 1 hour response latency, SQS acts as a shock absorber. It buffers email volume spikes, enabling batched and rate-smoothed Lambda processing instead of immediate 1:1 execution triggers.
